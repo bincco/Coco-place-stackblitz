@@ -42,7 +42,8 @@ const PROMPT = `너는 장소 캡처 이미지(지도 앱, 블로그, 인스타�
   "address": "도로명 또는 지번 주소 (없으면 null)",
   "region": "짧은 지역명. 예: '성주', '대구 수성구', '경주' (없으면 null)",
   "category": "다음 중 가장 알맞은 하나: 카페, 맛집, 여행지, 숙소, 전시·문화, 쇼핑, 체험, 기타",
-  "summary": "장소에 대한 한두 문장 소개 요약 (원문이 없으면 null)"
+  "summary": "장소에 대한 한두 문장 소개 요약 (원문이 없으면 null)",
+  "photo_box": "캡처 이미지 안에 매장·음식·풍경 등 실제 사진이 들어 있으면 가장 대표 사진 1개의 [ymin, xmin, ymax, xmax] (0~1000 정수 좌표), 사진이 없으면 null"
 }`
 
 function stripCodeFence(text: string): string {
@@ -86,13 +87,27 @@ export function parseExtractedJson(text: string): ExtractedInfo {
     region: str('region'),
     category: str('category'),
     summary: str('summary') ?? str('description'),
+    photo_box: Array.isArray((obj as any).photo_box) && (obj as any).photo_box.length === 4 ? (obj as any).photo_box.map(Number) as [number,number,number,number] : null,
   }
+}
+export function cropImageByBox(dataUrl: string, box: [number, number, number, number]): Promise<string> {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const [y1, x1, y2, x2] = box.map(n => Math.max(0, Math.min(1000, Number(n))));
+      const sx = Math.round((x1/1000)*img.naturalWidth), sy = Math.round((y1/1000)*img.naturalHeight);
+      const sw = Math.max(1, Math.round(((x2-x1)/1000)*img.naturalWidth)), sh = Math.max(1, Math.round(((y2-y1)/1000)*img.naturalHeight));
+      const c = document.createElement('canvas'); c.width = sw; c.height = sh;
+      c.getContext('2d')!.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+      res(c.toDataURL('image/jpeg', 0.85));
+    }; img.onerror = () => rej(new Error('크롭 실패')); img.src = dataUrl;
+  });
 }
 
 async function callGemini(dataUrl: string, mimeType: string, apiKey: string, signal?: AbortSignal): Promise<string> {
   const base64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl
   const res = await fetch(
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     {
       method: 'POST',
       headers: {
@@ -197,7 +212,7 @@ export interface VisionCallResult {
 
 /**
  * 캡처 이미지에서 { title, phone, address, region, category, summary } 를 추출합니다.
- * Gemini(기본: gemini-2.5-flash) 또는 OpenAI(gpt-4o-mini) 를 사용합니다.
+ * Gemini(기본: gemini-3.5-flash-lite) 또는 OpenAI(gpt-4o-mini) 를 사용합니다.
  */
 export async function extractFromCapture(params: {
   dataUrl: string

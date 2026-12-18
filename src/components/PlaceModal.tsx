@@ -5,6 +5,7 @@ import { CATEGORY_SUGGESTIONS, REGION_SUGGESTIONS } from '../types'
 import { MissingOgEndpointError, fetchLinkMeta } from '../lib/og'
 import {
   NoApiKeyError,
+  cropImageByBox,
   extractFromCapture,
   fileToDataUrl,
   getEffectiveKeys,
@@ -357,7 +358,8 @@ export function PlaceModal({
         signal: controller.signal,
       })
       const { filled, kept, phone, address } = applyExtracted(result.info)
-      const providerLabel = result.provider === 'gemini' ? 'Gemini 2.5 Flash' : 'GPT-4o mini'
+      if (result.info.photo_box && !draftRef.current.image_url.trim()) { try { const cr = await cropImageByBox(captureDataUrl, result.info.photo_box); const nx = { ...draftRef.current, image_url: cr }; draftRef.current = nx; setDraft(nx); setImageLoadError(false); filled.push('대표 이미지(캡처 크롭)'); } catch {} }
+      const providerLabel = result.provider === 'gemini' ? 'Gemini 3.5 Flash-Lite' : 'GPT-4o mini'
       const envNote = result.usedEnvKey ? ' (환경변수 키 사용)' : ''
       const info = result.info
 

@@ -77,7 +77,7 @@ export function ApiKeyModal({ open, keys, onSave, onClose }: ApiKeyModalProps) {
                 className={`seg-btn${provider === 'gemini' ? ' active' : ''}`}
                 onClick={() => setProvider('gemini')}
               >
-                Google Gemini <span className="seg-sub">gemini-2.5-flash</span>
+                Google Gemini <span className="seg-sub">gemini-3.5-flash-lite</span>
               </button>
               <button
                 type="button"

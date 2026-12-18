@@ -35,6 +35,7 @@ export interface ExtractedInfo {
   region?: string | null
   category?: string | null
   summary?: string | null
+  photo_box?: [number, number, number, number] | null
 }
 
 export interface LinkMeta {
