@@ -1,0 +1,98 @@
+import { cloneStarterPlaces } from '../data/starterPlaces'
+import type { ApiKeys, Place } from '../types'
+
+export const PLACES_KEY = 'coco_place_v1'
+export const API_KEYS_KEY = 'coco_place_api_keys_v1'
+
+function safeGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSet(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value)
+  } catch {
+    // 저장소 용량 초과(예: 큰 data URL 이미지) 등은 조용히 무시
+  }
+}
+
+function normalizePlace(raw: Partial<Place>): Place | null {
+  if (!raw || typeof raw !== 'object') return null
+  const title = String(raw.title ?? '').trim()
+  if (!title) return null
+  const lat = typeof raw.lat === 'number' && Number.isFinite(raw.lat) ? raw.lat : null
+  const lng = typeof raw.lng === 'number' && Number.isFinite(raw.lng) ? raw.lng : null
+  const rot = typeof raw.pin_rotation === 'number' && Number.isFinite(raw.pin_rotation) ? raw.pin_rotation : 0
+  return {
+    id: String(raw.id ?? `place-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`),
+    title,
+    summary: String(raw.summary ?? ''),
+    region: String(raw.region ?? '').trim(),
+    category: String(raw.category ?? '').trim(),
+    status: raw.status === 'visited' ? 'visited' : 'wish',
+    visited_at: raw.status === 'visited' ? (raw.visited_at ?? new Date().toISOString()) : null,
+    memo: String(raw.memo ?? ''),
+    url: String(raw.url ?? ''),
+    image_url: String(raw.image_url ?? ''),
+    lat,
+    lng,
+    pin_rotation: Math.max(-5, Math.min(5, rot)),
+    created_at: String(raw.created_at ?? new Date().toISOString()),
+    updated_at: raw.updated_at,
+  }
+}
+
+export function loadPlaces(): Place[] {
+  const raw = safeGet(PLACES_KEY)
+  if (raw === null) {
+    const starter = cloneStarterPlaces()
+    savePlaces(starter)
+    return starter
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) throw new Error('not an array')
+    const list = parsed
+      .map((item) => normalizePlace(item as Partial<Place>))
+      .filter((p): p is Place => p !== null)
+    return list
+  } catch {
+    const starter = cloneStarterPlaces()
+    savePlaces(starter)
+    return starter
+  }
+}
+
+export function savePlaces(places: Place[]): void {
+  safeSet(PLACES_KEY, JSON.stringify(places))
+}
+
+export function loadApiKeys(): ApiKeys {
+  const raw = safeGet(API_KEYS_KEY)
+  const fallback: ApiKeys = { provider: 'gemini', gemini: '', openai: '' }
+  if (!raw) return fallback
+  try {
+    const parsed = JSON.parse(raw) as Partial<ApiKeys>
+    return {
+      provider: parsed.provider === 'openai' ? 'openai' : 'gemini',
+      gemini: String(parsed.gemini ?? ''),
+      openai: String(parsed.openai ?? ''),
+    }
+  } catch {
+    return fallback
+  }
+}
+
+export function saveApiKeys(keys: ApiKeys): void {
+  safeSet(API_KEYS_KEY, JSON.stringify(keys))
+}
+
+export function newPlaceId(): string {
+  const c = globalThis.crypto as Crypto | undefined
+  if (c && typeof c.randomUUID === 'function') return `place-${c.randomUUID()}`
+  return `place-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}

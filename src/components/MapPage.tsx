@@ -1,0 +1,431 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import L from 'leaflet'
+import type { Place } from '../types'
+import { fallbackThumbDataUrl } from '../lib/imageFallback'
+import { CoverFallback } from './CoverFallback'
+
+interface MapPageProps {
+  places: Place[]
+  onUpdatePlace: (id: string, patch: Partial<Place>) => void
+  onEdit: (place: Place) => void
+}
+
+type PinnedPlace = Place & { lat: number; lng: number }
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function safeDataUrlForAttr(url: string): string {
+  return url.replace(/'/g, '%27').replace(/"/g, '%22')
+}
+
+/** 폴라로이드 사진 핀 HTML (커스텀 divIcon 내부) */
+function buildPolaroidHtml(place: Place, active: boolean): string {
+  const rot = Math.max(-5, Math.min(5, Number.isFinite(place.pin_rotation) ? place.pin_rotation : 0))
+  const img = place.image_url.trim()
+  const fallbackThumb = safeDataUrlForAttr(fallbackThumbDataUrl(place.category))
+  const imgHtml = img
+    ? `<img class="cp-polaroid-thumb" src="${escapeHtml(img)}" alt="" onerror="this.onerror=null;this.src='${fallbackThumb}'" />`
+    : `<img class="cp-polaroid-thumb" src="${fallbackThumb}" alt="" />`
+  const fullTitle = place.title || '장소'
+  const shortTitle = fullTitle.length > 11 ? `${fullTitle.slice(0, 11)}…` : fullTitle
+  const wishBadge = place.status === 'wish' ? '<span class="cp-polaroid-wish">가볼 곳</span>' : ''
+  return `<div class="cp-polaroid${active ? ' active' : ''}" style="--rot:${rot}deg" title="${escapeHtml(fullTitle)}">
+    <span class="cp-polaroid-tack" aria-hidden="true"></span>
+    ${wishBadge}
+    ${imgHtml}
+    <div class="cp-polaroid-caption">${escapeHtml(shortTitle)}</div>
+  </div>`
+}
+
+function formatVisitedDate(iso: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${d.getFullYear()}. ${d.getMonth() + 1}. ${d.getDate()}. 방문`
+}
+
+function PreviewCover({ place }: { place: Place }) {
+  const [err, setErr] = useState(false)
+  const src = place.image_url.trim()
+  useEffect(() => {
+    setErr(false)
+  }, [src])
+  if (!src || err) {
+    return <CoverFallback category={place.category} title={place.title} className="map-detail-cover cover-fallback" />
+  }
+  return <img className="map-detail-cover" src={src} alt={place.title} onError={() => setErr(true)} />
+}
+
+export function MapPage({ places, onUpdatePlace, onEdit }: MapPageProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const mapRef = useRef<L.Map | null>(null)
+  const markersLayerRef = useRef<L.LayerGroup | null>(null)
+  const markersRef = useRef<Map<string, L.Marker>>(new Map())
+  const didFitRef = useRef(false)
+
+  const [includeWish, setIncludeWish] = useState(false)
+  const [mapRegion, setMapRegion] = useState('all')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [placingId, setPlacingId] = useState<string | null>(null)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [notice, setNotice] = useState('')
+
+  // 최신 값 참조 (Leaflet 이벤트 핸들러가 오래된 클로저를 잡지 않도록)
+  const placesRef = useRef(places)
+  placesRef.current = places
+  const placingIdRef = useRef<string | null>(null)
+  placingIdRef.current = placingId
+  const onUpdateRef = useRef(onUpdatePlace)
+  onUpdateRef.current = onUpdatePlace
+
+  const regions = useMemo(
+    () =>
+      Array.from(new Set(places.map((p) => p.region.trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'ko')),
+    [places],
+  )
+
+  const pinnedPlaces = useMemo<PinnedPlace[]>(() => {
+    return places
+      .filter((p) => (mapRegion === 'all' || p.region === mapRegion) && (includeWish || p.status === 'visited'))
+      .filter((p): p is PinnedPlace => p.lat !== null && p.lng !== null)
+  }, [places, mapRegion, includeWish])
+
+  /** 미배치 장소: 지역 칩 필터만 적용 (가볼 곳 포함 토글과 무관하게 위치를 찍을 수 있도록) */
+  const unplacedPlaces = useMemo(
+    () => places.filter((p) => (mapRegion === 'all' || p.region === mapRegion) && (p.lat === null || p.lng === null)),
+    [places, mapRegion],
+  )
+
+  const selectedPlace = useMemo(
+    () => (selectedId ? places.find((p) => p.id === selectedId) ?? null : null),
+    [places, selectedId],
+  )
+
+  const placingTarget = useMemo(
+    () => (placingId ? places.find((p) => p.id === placingId) ?? null : null),
+    [places, placingId],
+  )
+
+  const handleMapClick = (lat: number, lng: number) => {
+    const placing = placingIdRef.current
+    if (!placing) return
+    const target = placesRef.current.find((p) => p.id === placing)
+    if (!target) {
+      setPlacingId(null)
+      return
+    }
+    onUpdateRef.current(target.id, { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) })
+    setPlacingId(null)
+    setSelectedId(target.id)
+    setDrawerOpen(false)
+    if (target.status === 'wish') setIncludeWish(true)
+    setNotice(`📍 「${target.title}」 위치를 지도에 꽂았어요`)
+    mapRef.current?.panTo([lat, lng])
+  }
+  const onMapClickRef = useRef(handleMapClick)
+  onMapClickRef.current = handleMapClick
+
+  const handlePinClick = (place: PinnedPlace) => {
+    if (placingIdRef.current) {
+      // 위치 찍기 모드에서 다른 핀을 누르면 그 좌표로 배치
+      handleMapClick(place.lat, place.lng)
+      return
+    }
+    setSelectedId(place.id)
+  }
+  const onPinClickRef = useRef(handlePinClick)
+  onPinClickRef.current = handlePinClick
+
+  // 1) Leaflet 지도 초기화 (leaflet 직접 사용 — react-leaflet 의존성 없음)
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+
+    const map = L.map(el, {
+      zoomControl: false,
+      attributionControl: true,
+      minZoom: 3,
+      worldCopyJump: true,
+    })
+    map.setView([35.95, 128.1], 8)
+
+    L.control.zoom({ position: 'bottomleft' }).addTo(map)
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors',
+    }).addTo(map)
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      onMapClickRef.current(e.latlng.lat, e.latlng.lng)
+    })
+
+    mapRef.current = map
+    const resizeTimer = window.setTimeout(() => map.invalidateSize(), 150)
+
+    return () => {
+      window.clearTimeout(resizeTimer)
+      map.off()
+      map.remove()
+      mapRef.current = null
+      markersLayerRef.current = null
+      markersRef.current.clear()
+      didFitRef.current = false
+    }
+  }, [])
+
+  // 2) 첫 로드 시 핀 전체가 보이도록 지도 범위 맞춤
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || didFitRef.current) return
+    const withCoords = places.filter((p): p is PinnedPlace => p.lat !== null && p.lng !== null)
+    if (withCoords.length === 0) return
+    didFitRef.current = true
+    const bounds = L.latLngBounds(withCoords.map((p) => [p.lat, p.lng] as [number, number]))
+    map.fitBounds(bounds.pad(0.35), { maxZoom: 12, animate: false })
+  }, [places])
+
+  // 3) 폴라로이드 핀 마커 동기화
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    if (!markersLayerRef.current) {
+      markersLayerRef.current = L.layerGroup().addTo(map)
+    }
+    const layer = markersLayerRef.current
+    layer.clearLayers()
+    markersRef.current.clear()
+
+    pinnedPlaces.forEach((p) => {
+      const active = p.id === selectedId
+      const marker = L.marker([p.lat, p.lng], {
+        icon: L.divIcon({
+          className: 'cp-pin-root',
+          html: buildPolaroidHtml(p, active),
+          iconSize: [96, 122],
+          iconAnchor: [48, 118],
+        }),
+        riseOnHover: true,
+        zIndexOffset: active ? 2000 : 0,
+        keyboard: false,
+      })
+      marker.on('click', () => {
+        onPinClickRef.current(p)
+      })
+      marker.addTo(layer)
+      markersRef.current.set(p.id, marker)
+    })
+  }, [pinnedPlaces, selectedId])
+
+  // 4) 안내 문구 자동 숨김
+  useEffect(() => {
+    if (!notice) return
+    const t = window.setTimeout(() => setNotice(''), 3200)
+    return () => window.clearTimeout(t)
+  }, [notice])
+
+  // 5) 선택된 장소가 없어지면 선택 해제
+  useEffect(() => {
+    if (selectedId && !places.some((p) => p.id === selectedId)) setSelectedId(null)
+    if (placingId && !places.some((p) => p.id === placingId)) setPlacingId(null)
+  }, [places, selectedId, placingId])
+
+  // Esc: 위치 찍기 취소 / 미리보기 닫기 / 서랍 닫기
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (placingId) setPlacingId(null)
+      else if (selectedId) setSelectedId(null)
+      else if (drawerOpen) setDrawerOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [placingId, selectedId, drawerOpen])
+
+  const startPlacing = (id: string) => {
+    setPlacingId(id)
+    setSelectedId(null)
+    setDrawerOpen(false)
+  }
+
+  return (
+    <section className="map-page" aria-label="폴라로이드 지도">
+      <div className="map-stage">
+        <div ref={containerRef} className={`leaflet-host${placingId ? ' placing-mode' : ''}`} />
+
+        <div className="map-top-layer">
+          <div className="map-overlay-bar">
+            <div className="map-region-chips" role="group" aria-label="지역 필터">
+            <button
+              type="button"
+              className={`chip-btn${mapRegion === 'all' ? ' active' : ''}`}
+              aria-pressed={mapRegion === 'all'}
+              onClick={() => setMapRegion('all')}
+            >
+              전체
+            </button>
+            {regions.map((r) => (
+              <button
+                key={r}
+                type="button"
+                className={`chip-btn${mapRegion === r ? ' active' : ''}`}
+                aria-pressed={mapRegion === r}
+                onClick={() => setMapRegion(r)}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+
+          <div className="map-overlay-row">
+            <div className="map-pill-group" role="group" aria-label="지도에 표시할 방문 상태">
+              <button
+                type="button"
+                className={`pill-btn${!includeWish ? ' active' : ''}`}
+                aria-pressed={!includeWish}
+                onClick={() => setIncludeWish(false)}
+              >
+                가본 곳(폴라로이드)
+              </button>
+              <button
+                type="button"
+                className={`pill-btn${includeWish ? ' active' : ''}`}
+                aria-pressed={includeWish}
+                onClick={() => setIncludeWish(true)}
+              >
+                가볼 곳 포함
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className={`chip-btn unplaced-btn${drawerOpen ? ' active' : ''}`}
+              aria-expanded={drawerOpen}
+              aria-controls="unplaced-drawer"
+              onClick={() => setDrawerOpen((v) => !v)}
+            >
+              📌 미배치 장소 ({unplacedPlaces.length})
+              <span className="chip-caret" aria-hidden="true">
+                {drawerOpen ? '▾' : '▸'}
+              </span>
+            </button>
+          </div>
+          </div>
+
+          {placingTarget && (
+            <div className="placing-banner" role="status">
+              <span>
+                📍 「{placingTarget.title}」 놓을 위치를 지도에서 클릭하세요
+                <span className="placing-sub"> (핀이 이미 있는 곳을 눌러도 그 자리로 배치돼요)</span>
+              </span>
+              <button type="button" className="btn btn-ghost btn-xs" onClick={() => setPlacingId(null)}>
+                취소
+              </button>
+            </div>
+          )}
+
+          {notice && (
+            <div className="map-notice" role="status">
+              {notice}
+            </div>
+          )}
+
+          {drawerOpen && (
+            <aside className="unplaced-drawer" id="unplaced-drawer" aria-label="미배치 장소 목록">
+              <div className="drawer-head">
+                <h3 className="drawer-title">미배치 장소 ({unplacedPlaces.length})</h3>
+                <button type="button" className="icon-btn" onClick={() => setDrawerOpen(false)} aria-label="서랍 닫기">
+                  ✕
+                </button>
+              </div>
+              {unplacedPlaces.length === 0 ? (
+                <p className="drawer-empty">이 지역의 모든 장소가 지도에 배치됐어요 🎉</p>
+              ) : (
+                <>
+                  <p className="drawer-desc">장소를 고르고 지도를 클릭하면 그 자리에 폴라로이드 핀이 꽂혀요.</p>
+                  <ul className="drawer-list">
+                    {unplacedPlaces.map((p) => (
+                      <li key={p.id} className="drawer-item">
+                        <div className="drawer-item-info">
+                          <span className="drawer-item-title">{p.title}</span>
+                          <span className="drawer-item-tags">
+                            {p.region && <span className="tag tag-region">📍 {p.region}</span>}
+                            {p.category && <span className="tag tag-category">{p.category}</span>}
+                            <span className={`tag ${p.status === 'visited' ? 'tag-visited' : ''}`}>
+                              {p.status === 'visited' ? '가본 곳' : '가볼 곳'}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="drawer-item-actions">
+                          <button type="button" className="btn btn-key btn-xs" onClick={() => startPlacing(p.id)}>
+                            📍 위치 찍기
+                          </button>
+                          <button type="button" className="btn btn-ghost btn-xs" onClick={() => onEdit(p)}>
+                            ✏️
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </aside>
+          )}
+        </div>
+
+        {selectedPlace && (
+          <div className="map-detail-card" role="dialog" aria-label={`${selectedPlace.title} 미리보기`}>
+            <PreviewCover place={selectedPlace} />
+            <div className="map-detail-head">
+              <div>
+                <h3 className="map-detail-title">{selectedPlace.title}</h3>
+                <div className="tag-row map-detail-tags">
+                  {selectedPlace.region && <span className="tag tag-region">📍 {selectedPlace.region}</span>}
+                  {selectedPlace.category && <span className="tag tag-category">{selectedPlace.category}</span>}
+                  <span className={`tag ${selectedPlace.status === 'visited' ? 'tag-visited' : 'tag-wish'}`}>
+                    {selectedPlace.status === 'visited'
+                      ? formatVisitedDate(selectedPlace.visited_at) || '가본 곳'
+                      : '가볼 곳'}
+                  </span>
+                </div>
+              </div>
+              <button type="button" className="icon-btn" onClick={() => setSelectedId(null)} aria-label="미리보기 닫기">
+                ✕
+              </button>
+            </div>
+
+            {selectedPlace.summary && <p className="map-detail-summary">{selectedPlace.summary}</p>}
+            {selectedPlace.memo && <p className="map-detail-memo">{selectedPlace.memo}</p>}
+            <p className="map-detail-coords">
+              {selectedPlace.lat !== null && selectedPlace.lng !== null
+                ? `위도 ${selectedPlace.lat.toFixed(5)} · 경도 ${selectedPlace.lng.toFixed(5)}`
+                : '아직 지도에 배치되지 않은 장소예요'}
+            </p>
+
+            <div className="map-detail-actions">
+              {selectedPlace.url && (
+                <a className="btn btn-ghost btn-sm" href={selectedPlace.url} target="_blank" rel="noopener noreferrer">
+                  원본 ↗
+                </a>
+              )}
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => startPlacing(selectedPlace.id)}>
+                📍 위치 다시 찍기
+              </button>
+              <button type="button" className="btn btn-key btn-sm" onClick={() => onEdit(selectedPlace)}>
+                ✏️ 수정/메모
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
