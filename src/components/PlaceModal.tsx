@@ -3,6 +3,8 @@ import type { ChangeEvent } from 'react'
 import type { ApiKeys, ExtractedInfo, Place, PlaceStatus } from '../types'
 import { CATEGORY_SUGGESTIONS, REGION_SUGGESTIONS } from '../types'
 import { MissingOgEndpointError, fetchLinkMeta } from '../lib/og'
+import { buildKakaoQuery, inferRegionFromAddress, searchKakaoPlace, suggestCategoryFromKakao } from '../lib/kakao'
+import type { KakaoImage, KakaoPlace } from '../lib/kakao'
 import {
   NoApiKeyError,
   cropImageByBox,
@@ -157,9 +159,23 @@ export function PlaceModal({
   const [jsonText, setJsonText] = useState('')
   const [jsonMsg, setJsonMsg] = useState<Banner | null>(null)
 
+  // 카카오 장소·이미지 검색
+  const [kakaoBusy, setKakaoBusy] = useState(false)
+  const [kakaoMsg, setKakaoMsg] = useState<Banner | null>(null)
+  const [kakaoPlaces, setKakaoPlaces] = useState<KakaoPlace[]>([])
+  const [kakaoImages, setKakaoImages] = useState<KakaoImage[]>([])
+  const [kakaoSelectedId, setKakaoSelectedId] = useState('')
+  const [kakaoQueryUsed, setKakaoQueryUsed] = useState('')
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({})
+  const kakaoAbortRef = useRef<AbortController | null>(null)
+
   // 모달 열림/대상 변경 시 초기화
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      abortRef.current?.abort()
+      kakaoAbortRef.current?.abort()
+      return
+    }
     const next = draftFromPlace(place)
     setDraft(next)
     draftRef.current = next
@@ -177,8 +193,17 @@ export function PlaceModal({
     setImagePreviewError(false)
     setJsonText('')
     setJsonMsg(null)
+    setKakaoBusy(false)
+    setKakaoMsg(null)
+    setKakaoPlaces([])
+    setKakaoImages([])
+    setKakaoSelectedId('')
+    setKakaoQueryUsed('')
+    setBrokenImages({})
     abortRef.current?.abort()
     abortRef.current = null
+    kakaoAbortRef.current?.abort()
+    kakaoAbortRef.current = null
   }, [open, place])
 
   // 이미지 URL 바뀌면 프리뷰 오류 초기화
@@ -225,7 +250,10 @@ export function PlaceModal({
 
   // 언마운트/닫힘 시 진행 중 요청 취소
   useEffect(() => {
-    return () => abortRef.current?.abort()
+    return () => {
+      abortRef.current?.abort()
+      kakaoAbortRef.current?.abort()
+    }
   }, [])
 
   const update = useCallback(<K extends keyof Draft>(key: K, value: Draft[K]) => {
@@ -285,6 +313,154 @@ export function PlaceModal({
       setFormError(err instanceof Error ? err.message : '이미지를 읽지 못했어요.')
     } finally {
       setImageBusy(false)
+    }
+  }
+
+  /** 대표 이미지가 비어 있으면 카카오 이미지 후보의 첫 번째를 자동으로 넣습니다. */
+  const autoPickFirstImageIfEmpty = (images: KakaoImage[]): string => {
+    const first = images[0]
+    if (!first || draftRef.current.image_url.trim()) return ''
+    const next = { ...draftRef.current, image_url: first.imageUrl }
+    draftRef.current = next
+    setDraft(next)
+    setImagePreviewError(false)
+    return '대표 이미지가 비어 있어 첫 번째 사진을 자동으로 넣었어요(다른 사진을 누르면 바뀌어요).'
+  }
+
+  /** 카카오 장소 후보를 골랐을 때 링크(카카오맵)·좌표·지역·메모(주소/전화)를 채웁니다. */
+  const applyKakaoPlace = (candidate: KakaoPlace, note = '') => {
+    const prev = draftRef.current
+    const next: Draft = { ...prev }
+    const filled: string[] = []
+    const kept: string[] = []
+
+    if (candidate.placeUrl) {
+      next.url = candidate.placeUrl
+      filled.push('링크(카카오맵)')
+    }
+    if (!next.title.trim() && candidate.name) {
+      next.title = candidate.name
+      filled.push('장소명')
+    }
+    if (!next.category.trim()) {
+      const suggested = suggestCategoryFromKakao(candidate.category)
+      if (suggested) {
+        next.category = suggested
+        filled.push('카테고리')
+      }
+    }
+    if (!next.region.trim()) {
+      const region = (candidate.region || inferRegionFromAddress(candidate.roadAddress || candidate.address)).trim()
+      if (region) {
+        next.region = region
+        filled.push('지역')
+      }
+    } else {
+      kept.push('지역')
+    }
+
+    if (Number.isFinite(candidate.lat) && Number.isFinite(candidate.lng)) {
+      next.lat = String(Number(candidate.lat.toFixed(6)))
+      next.lng = String(Number(candidate.lng.toFixed(6)))
+      filled.push('좌표(lat·lng)')
+    }
+
+    const addressLine = (candidate.roadAddress || candidate.address).trim()
+    const phoneLine = candidate.phone.trim()
+    const memoLines: string[] = []
+    if (addressLine && !next.memo.includes(addressLine)) memoLines.push(`주소: ${addressLine}`)
+    if (phoneLine && !next.memo.includes(phoneLine)) memoLines.push(`전화: ${phoneLine}`)
+    if (memoLines.length > 0) {
+      const memoWasEmpty = !next.memo.trim()
+      next.memo = memoWasEmpty ? memoLines.join('\n') : `${next.memo.trimEnd()}\n${memoLines.join('\n')}`
+      filled.push(memoWasEmpty ? '메모(주소·전화)' : '메모에 주소·전화 추가')
+    } else if (next.memo.trim()) {
+      kept.push('메모')
+    }
+
+    draftRef.current = next
+    setDraft(next)
+    setKakaoSelectedId(candidate.id)
+
+    const parts = [`「${candidate.name}」 정보를 채웠어요`]
+    parts.push(filled.length > 0 ? `채운 항목: ${filled.join(', ')}` : '새로 채운 항목은 없어요')
+    if (kept.length > 0) parts.push(`이미 내용이 있어 유지: ${kept.join(', ')}`)
+    setKakaoMsg({ kind: 'ok', text: `${parts.join(' — ')}.${note ? ` ${note}` : ''}` })
+  }
+
+  const handleKakaoPlaceClick = (candidate: KakaoPlace) => {
+    const autoNote = autoPickFirstImageIfEmpty(kakaoImages)
+    const note = autoNote || (kakaoImages.length > 0 ? '사진을 누르면 대표 이미지가 바뀌어요.' : '')
+    applyKakaoPlace(candidate, note)
+  }
+
+  const applyKakaoImage = (image: KakaoImage) => {
+    const next = { ...draftRef.current, image_url: image.imageUrl }
+    draftRef.current = next
+    setDraft(next)
+    setImagePreviewError(false)
+    setKakaoMsg({
+      kind: 'ok',
+      text: `대표 이미지로 적용했어요${image.displaySitename ? ` (출처: ${image.displaySitename})` : ''}. 아래 미리보기에서 확인해 주세요.`,
+    })
+  }
+
+  const handleKakaoSearch = async () => {
+    const query = buildKakaoQuery(draftRef.current.title, draftRef.current.region)
+    if (!query) {
+      setKakaoMsg({ kind: 'error', text: '먼저 장소명(또는 지역)을 입력해 주세요.' })
+      return
+    }
+    kakaoAbortRef.current?.abort()
+    const controller = new AbortController()
+    kakaoAbortRef.current = controller
+    setKakaoBusy(true)
+    setKakaoMsg(null)
+    setKakaoPlaces([])
+    setKakaoImages([])
+    setKakaoSelectedId('')
+    setKakaoQueryUsed(query)
+    setBrokenImages({})
+    try {
+      const result = await searchKakaoPlace(query, controller.signal)
+      setKakaoPlaces(result.places)
+      setKakaoImages(result.images)
+
+      if (result.places.length === 0 && result.images.length === 0) {
+        const detail = result.imageError ? ` (사진 검색: ${result.imageError.message})` : ''
+        setKakaoMsg({
+          kind: 'warn',
+          text: `카카오에서 '${query}' 를 찾지 못했어요. 검색어를 조금 더 정확히 적어 다시 시도해 주세요.${detail}`,
+        })
+        return
+      }
+
+      const autoNote = autoPickFirstImageIfEmpty(result.images)
+      const imageNote = autoNote || (result.images.length > 0 ? '마음에 드는 사진을 누르면 대표 이미지가 바뀌어요.' : '')
+      const imageErrNote = result.imageError ? ` 사진 검색 일부 실패: ${result.imageError.message}` : ''
+
+      if (result.places.length === 1) {
+        applyKakaoPlace(result.places[0], `${imageNote}${imageErrNote}`.trim())
+        return
+      }
+
+      const head =
+        result.places.length > 0
+          ? `장소 후보 ${result.places.length}곳을 찾았어요. 맞는 곳을 누르면 링크·좌표·지역·메모가 채워져요.`
+          : '장소 후보는 없고 사진 후보만 찾았어요.'
+      setKakaoMsg({
+        kind: result.places.length > 0 ? 'info' : 'warn',
+        text: [head, imageNote, imageErrNote].filter(Boolean).join(' '),
+      })
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
+      const msg = err instanceof Error ? err.message : String(err)
+      setKakaoMsg({ kind: 'error', text: `카카오 검색 실패: ${msg}` })
+    } finally {
+      if (kakaoAbortRef.current === controller) {
+        kakaoAbortRef.current = null
+        setKakaoBusy(false)
+      }
     }
   }
 
@@ -531,6 +707,7 @@ export function PlaceModal({
 
   const activeProvider = getEffectiveKeys(keys).provider
   const noKey = !hasAnyApiKey(keys)
+  const visibleKakaoImages = kakaoImages.filter((img) => !brokenImages[img.thumbnailUrl]).slice(0, 6)
 
   return (
     <div
@@ -651,6 +828,80 @@ export function PlaceModal({
               placeholder="예: 성밖숲 한옥 로스터리"
             />
           </div>
+
+          {/* ============ 카카오 맵주소·사진 검색 ============ */}
+          <section className="kakao-box" aria-label="카카오로 맵주소·사진 찾기">
+            <div className="kakao-box-head">
+              <h3 className="kakao-title">🗺️ 카카오로 맵주소·사진 찾기</h3>
+              <span className="kakao-sub">장소명(과 지역)으로 주소·좌표·전화·대표 사진을 찾아요</span>
+            </div>
+
+            <div className="kakao-actions">
+              <button
+                type="button"
+                className="btn btn-key btn-sm kakao-run-btn"
+                onClick={() => void handleKakaoSearch()}
+                disabled={kakaoBusy}
+              >
+                {kakaoBusy ? '찾는 중…' : '🗺️ 카카오로 맵주소·사진 찾기'}
+              </button>
+              {kakaoQueryUsed && <span className="kakao-query-meta">검색어: {kakaoQueryUsed}</span>}
+            </div>
+
+            {kakaoMsg && (
+              <div className={`info-banner ${kakaoMsg.kind}`} role="status">
+                {kakaoMsg.text}
+              </div>
+            )}
+
+            {kakaoPlaces.length > 0 && (
+              <ul className="kakao-place-list" aria-label="카카오 장소 후보">
+                {kakaoPlaces.map((p) => (
+                  <li key={p.id}>
+                    <button
+                      type="button"
+                      className={`kakao-place-item${kakaoSelectedId === p.id ? ' active' : ''}`}
+                      onClick={() => handleKakaoPlaceClick(p)}
+                    >
+                      <span className="kakao-place-name">{p.name}</span>
+                      <span className="kakao-place-addr">{p.roadAddress || p.address || '주소 정보 없음'}</span>
+                      <span className="kakao-place-meta">
+                        {p.category || '카테고리 정보 없음'}
+                        {p.phone ? ` · ☎ ${p.phone}` : ''}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {visibleKakaoImages.length > 0 && (
+              <div className="kakao-image-grid" role="group" aria-label="카카오 이미지 후보">
+                {visibleKakaoImages.map((img) => {
+                  const active = draft.image_url.trim() === img.imageUrl
+                  return (
+                    <button
+                      key={img.imageUrl}
+                      type="button"
+                      className={`kakao-image-btn${active ? ' active' : ''}`}
+                      onClick={() => applyKakaoImage(img)}
+                      aria-pressed={active}
+                      aria-label={img.displaySitename ? `${img.displaySitename} 사진을 대표 이미지로` : '이 사진을 대표 이미지로'}
+                      title={img.displaySitename ? `${img.displaySitename} · 대표 이미지로 적용` : '대표 이미지로 적용'}
+                    >
+                      <img
+                        src={img.thumbnailUrl}
+                        alt=""
+                        loading="lazy"
+                        onError={() => setBrokenImages((prev) => ({ ...prev, [img.thumbnailUrl]: true }))}
+                      />
+                      {img.displaySitename && <span className="kakao-image-src">{img.displaySitename}</span>}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </section>
 
           <div className="field">
             <label className="field-label" htmlFor="place-summary">
