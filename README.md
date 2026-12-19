@@ -19,9 +19,13 @@ StackBlitz에서 바로 열어 실행·테스트할 수 있도록 구성했습�
   - 핀 클릭 시 미리보기 카드(수정/원본 링크/위치 다시 찍기)
 - **장소 추가·수정 모달**
   - 링크(URL) + `링크 확인`, 장소명, 요약, 대표 이미지 URL/파일 업로드(미리보기), 지역, 카테고리, 방문 상태, 방문일, 메모, `lat`/`lng`, `pin_rotation` 슬라이더
+  - **🗺️ 카카오로 맵주소·사진 찾기**: 장소명(있으면 지역도 함께 조합)으로 카카오 로컬 키워드 검색 + 카카오(다음) 이미지 검색을 호출해
+    - 장소 후보를 짧게 보여 주고, 클릭하면 **카카오맵 링크(`url`)**, **좌표(`lat`/`lng`)**, **지역(비어 있으면 주소에서 추론)**, **메모(주소·전화, 비어 있거나 없는 항목만)**를 채웁니다. (후보가 1곳이면 바로 채워요)
+    - 이미지 검색 썸네일을 가로로 보여 주고, 클릭하면 대표 이미지(`image_url`)로 바로 적용됩니다. (대표 이미지가 비어 있으면 첫 번째 사진을 자동 선택)
+    - 실제 카카오 API 호출은 Vercel 서버리스 함수 `/api/kakao-place`가 대신하므로 브라우저에 REST API 키가 노출되지 않습니다.
   - **📸 캡처에서 자동 추출(핵심)**: 모달 안에 스크린샷을 올리거나 `Ctrl+V`로 붙여넣고 `✨ 캡처에서 자동 추출`을 누르면
-    Gemini Vision(`gemini-2.5-flash`) 또는 OpenAI(`gpt-4o-mini`)가 `{ title, phone, address, region, category, summary }`를 뽑아 **빈 칸만** 채웁니다.
-    `phone`·`address`는 메모가 비어 있을 때만 `전화: … / 주소: …` 형태로 메모에 들어갑니다.
+    Gemini Vision(`gemini-3.5-flash-lite`) 또는 OpenAI(`gpt-4o-mini`)가 `{ title, phone, address, region, category, summary, photo_box }`를 뽑아 **빈 칸만** 채웁니다.
+    `phone`·`address`는 메모가 비어 있을 때만 `전화: … / 주소: …` 형태로 메모에 들어가고, `photo_box`가 있으면 캡처에서 대표 사진 영역을 자동으로 잘라 대표 이미지로 넣습니다.
   - **🧩 캡처 JSON 채우기**: 다른 AI가 뽑아 준 JSON을 붙여넣어 빈 칸을 채우는 수동 대체 입력
 - **데이터**: `localStorage`(`coco_place_v1`)에 CRUD 저장. 첫 실행 시 샘플 장소 6곳(그중 4곳은 좌표·기울기 포함)이 들어 있어 `/map`을 열자마자 폴라로이드 핀이 보입니다. 상단 `샘플 초기화`(인라인 확인)로 되돌리기 가능.
 
@@ -29,7 +33,7 @@ StackBlitz에서 바로 열어 실행·테스트할 수 있도록 구성했습�
 
 ### 방법 1 — zip 업로드 (추천)
 1. [stackblitz.com](https://stackblitz.com)에 접속(로그인 불필요, 무료).
-2. 대시보드에서 **Upload project** / **Open Project → Upload** 를 선택하고 `coco-place-stackblitz.zip`을 올립니다.
+2. 대시보드에서 **Upload project** / **Open Project → Upload** 를 선택하고 `coco-place.zip`을 올립니다.
    - 또는 StackBlitz 새 창에 zip 파일을 드래그 앤 드롭해도 됩니다.
 3. 자동으로 `npm install` → `npm run dev`가 실행되며 오른쪽 미리보기 창에 앱이 뜹니다.
 4. `/map` 탭은 미리보기 창 상단의 주소 뒤에 `/map`을 붙이거나(또는 새 탭에서 열어) 확인할 수 있고, 앱 안의 **폴라로이드 지도** 탭 버튼으로도 바로 전환됩니다.
@@ -43,6 +47,31 @@ npm install
 npm run dev      # http://localhost:5173
 npm run build    # 타입 체크 + 프로덕션 빌드
 ```
+
+## 🗺️ 카카오로 맵주소·사진 찾기 (Vercel 서버리스 함수)
+
+`api/kakao-place.ts`는 Vercel Node 서버리스 함수입니다. `KAKAO_REST_API_KEY` 환경변수로 카카오 API를 서버에서 호출합니다.
+
+- 호출: `GET /api/kakao-place?query=<장소명 또는 장소명 지역>` (프론트에서는 `src/lib/kakao.ts`의 `searchKakaoPlace()`가 호출)
+- 카카오 로컬 키워드 검색 `https://dapi.kakao.com/v2/local/search/keyword.json?query=…&size=5` → `places[]`의 `name`, `address`, `roadAddress`, `phone`, `placeUrl`, `lat`, `lng`, `category`, `region`
+- 카카오(다음) 이미지 검색 `https://dapi.kakao.com/v2/search/image?query=…&size=6` → `images[]`의 `imageUrl`, `thumbnailUrl`, `displaySitename`
+- `KAKAO_REST_API_KEY`가 없으면 `500 { "error": "KAKAO_REST_API_KEY_MISSING", "message": "…" }`를 돌려주고, 모달에 안내 배너가 표시됩니다.
+- `vercel.json`의 rewrites는 `/api/` 경로를 SPA fallback(`index.html`)에서 제외해 `/api/kakao-place`가 서버리스 함수로 그대로 전달되게 합니다.
+
+### 1) 카카오 REST API 키 발급
+1. [Kakao Developers](https://developers.kakao.com)에 로그인 → **내 애플리케이션** → 애플리케이션 선택(없으면 **애플리케이션 추가하기**로 새로 만들기)
+2. **앱 키**에서 **REST API 키**를 복사합니다.
+3. **카카오맵** 사용을 켜지 않아도 로컬 키워드 검색은 REST API 키만으로 동작합니다. (카카오 개발자 콘솔의 API 사용 설정에서 `카카오맵`이 꺼져 있으면 켜 주세요.)
+
+### 2) Vercel 환경변수 등록 + Redeploy
+1. [Vercel](https://vercel.com) → 프로젝트 → **Settings** → **Environment Variables**
+2. Key: `KAKAO_REST_API_KEY` / Value: 복사한 REST API 키 → **Save** (Production·Preview·Development 모두 체크)
+3. **Deployments** 탭에서 최신 배포 오른쪽 `⋯` → **Redeploy** (환경변수는 새 배포부터 적용됩니다.)
+4. 배포가 끝나면 앱에서 `+ 장소 추가` → 장소명 입력 → **🗺️ 카카오로 맵주소·사진 찾기** 버튼으로 확인합니다.
+
+### 로컬에서 `/api` 함수까지 테스트하려면
+- `vercel dev`(Vercel CLI)로 실행하면 `/api/kakao-place`도 함께 실행됩니다. (`KAKAO_REST_API_KEY`는 `.env` 또는 셸 환경변수로 지정)
+- `npm run dev`(Vite)만 실행하면 `/api` 함수가 없으므로 검색 버튼은 "카카오 검색 API를 찾지 못했어요" 안내를 보여 줍니다.
 
 ## 🔑 캡처 자동 추출 테스트 방법
 
@@ -82,12 +111,15 @@ npm run build    # 타입 체크 + 프로덕션 빌드
 ## 📁 프로젝트 구조
 
 ```
-coco-place-stackblitz/
+coco-place/
 ├─ index.html
 ├─ package.json
 ├─ vite.config.ts
+├─ vercel.json               # /api/* 제외 SPA fallback rewrite
 ├─ tsconfig.json
 ├─ .env.example
+├─ api/
+│  └─ kakao-place.ts         # Vercel 서버리스 함수: 카카오 로컬 + 이미지 검색
 ├─ public/covers/            # 샘플 카드용 SVG 커버 6종
 └─ src/
    ├─ main.tsx
@@ -98,7 +130,8 @@ coco-place-stackblitz/
    ├─ data/starterPlaces.ts  # 샘플 장소 6곳(4곳 좌표·기울기 포함)
    ├─ lib/
    │  ├─ storage.ts          # localStorage CRUD
-   │  ├─ vision.ts           # Gemini 2.5 Flash / GPT-4o mini 캡처 추출
+   │  ├─ vision.ts           # Gemini 3.5 Flash-Lite / GPT-4o mini 캡처 추출 + photo_box 크롭
+   │  ├─ kakao.ts            # /api/kakao-place 호출·지역 추론·카테고리 제안
    │  ├─ og.ts               # VITE_OG_FUNCTION_URL 링크 메타데이터
    │  └─ imageFallback.ts    # 인라인 SVG 대체 이미지
    └─ components/
@@ -107,13 +140,14 @@ coco-place-stackblitz/
       ├─ PlaceCard.tsx
       ├─ CoverFallback.tsx
       ├─ MapPage.tsx         # leaflet 직접 사용 + 폴라로이드 핀
-      ├─ PlaceModal.tsx      # 추가/수정 + 캡처 자동 추출 + JSON 대체
+      ├─ PlaceModal.tsx      # 추가/수정 + 카카오 검색 + 캡처 자동 추출 + JSON 대체
       └─ ApiKeyModal.tsx     # Vision API 키 설정
 ```
 
 ## 🧪 기술 메모
 
 - **의존성**: `react@18`, `react-dom@18`, `leaflet@1.9`, `@types/leaflet`, `vite@6`, `typescript`, `@vitejs/plugin-react`
+- **서버리스 함수**: `api/kakao-place.ts`는 `@vercel/node` 없이 Vercel Node 런타임의 `(req, res)` 시그니처와 최소 타입으로 작성했습니다. `tsconfig.json`의 `include`에 `api`가 포함되어 `tsc --noEmit`이 함께 검사합니다. 키는 `KAKAO_REST_API_KEY`(서버 환경변수)에만 있고 프론트 번들에는 들어가지 않습니다.
 - `react-leaflet`은 React 18/19 peer dependency 충돌이 잦아 사용하지 않았고, `MapPage.tsx`의 `useEffect`에서 `L.map` / `L.tileLayer` / `L.marker(L.divIcon(...))`를 직접 다룹니다. (StrictMode에서도 깨지지 않게 cleanup에서 `map.remove()` 처리)
 - 지도 타일은 OpenStreetMap 공개 타일(`https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png`)을 사용합니다. 대량 트래픽에는 OSM 타일 사용 정책을 확인하세요.
 - 모든 데이터는 브라우저 `localStorage`에만 저장됩니다. (`coco_place_v1` = 장소 목록, `coco_place_api_keys_v1` = API 키)
